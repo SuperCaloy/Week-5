@@ -23,3 +23,10 @@ export async function writeOutputFiles(outputDir, { books, errors }) {
 
   return { booksPath, errorsPath, uniqueCount: uniqueBooks.length };
 }
+
+export async function writeRunReport(outputDir, report) {
+  await fs.mkdir(outputDir, { recursive: true });
+  const reportPath = path.join(outputDir, "run-report.json");
+  await fs.writeFile(reportPath, `${JSON.stringify(report, null, 2)}\n`, "utf8");
+  return reportPath;
+}

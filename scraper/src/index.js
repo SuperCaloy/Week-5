@@ -1,39 +1,11 @@
-import { createConfig } from "./config.js";
-import { createFetcher } from "./fetcher.js";
-import { discoverCatalogue } from "./discover.js";
-import { extractBookRecord } from "./extract.js";
-import { normalizeRecord } from "./normalize.js";
-import { validateRecords } from "./schema.js";
-import { writeOutputFiles } from "./storage.js";
+import { runPipeline } from "./pipeline.js";
 
 async function main() {
-  const config = createConfig();
-  const fetcher = createFetcher(config);
-  const discovery = await discoverCatalogue(fetcher, {
-    startUrl: config.startUrl,
-    allowedHost: config.allowedHost,
-    maxPages: config.maxPages,
-  });
-
-  const candidates = [];
-  for (const entry of discovery.entries) {
-    const page = await fetcher.fetchPage(entry.productUrl);
-    const raw = extractBookRecord(page.html, {
-      productUrl: entry.productUrl,
-      sourcePage: entry.sourcePage,
-      fetchedAt: page.fetchedAt,
-    });
-    candidates.push(normalizeRecord(raw));
-  }
-
-  const { valid, invalid } = validateRecords(candidates);
-  const stored = await writeOutputFiles(config.outputDir, {
-    books: valid,
-    errors: invalid,
-  });
+  const includeBrokenUrl = process.argv.includes("--include-broken-url");
+  const { report } = await runPipeline({ includeBrokenUrl });
 
   console.log(
-    `catalogue_pages=${discovery.cataloguePages}, unique_urls=${discovery.entries.length}, valid_records=${stored.uniqueCount}, invalid_records=${invalid.length}`
+    `catalogue_pages=${report.catalogue_pages}, discovered=${report.discovered_urls}, unique_urls=${report.unique_urls}, pages_fetched=${report.pages_fetched}, cache_hits=${report.cache_hits}, valid_records=${report.valid_records}, invalid_records=${report.invalid_records}, failed_pages=${report.failed_pages}, duration_ms=${report.duration_ms}`
   );
 }
 

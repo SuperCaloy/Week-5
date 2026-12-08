@@ -34,7 +34,9 @@ export function buildCachePath(cacheDir, url, label) {
     try {
       const parsed = new URL(url);
       const segments = parsed.pathname.split("/").filter(Boolean);
-      const meaningful = segments.filter((s) => s !== "index.html" && s !== "catalogue");
+      const meaningful = segments.filter(
+        (s) => s !== "index.html" && s !== "catalogue"
+      );
       pathPart = sanitizeSlug(meaningful.join("-") || "page").slice(0, 48) || "page";
     } catch {
       pathPart = "page";
@@ -53,6 +55,16 @@ export function buildCachePath(cacheDir, url, label) {
 
 function defaultSleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isRetryableError(err) {
+  if (!(err instanceof FetchError)) {
+    return false;
+  }
+  if (err.code === "TIMEOUT") {
+    return true;
+  }
+  return typeof err.status === "number" && err.status >= 500 && err.status < 600;
 }
 
 async function readCachedPage(cachePath, url) {
@@ -92,6 +104,7 @@ export function createFetcher(options) {
     userAgent,
     timeoutMs = 10_000,
     delayMs = 500,
+    retryDelayMs = 1_000,
     cacheDir,
     fetchImpl = globalThis.fetch,
     sleepImpl = defaultSleep,
@@ -100,18 +113,7 @@ export function createFetcher(options) {
 
   let hasMadeLiveRequest = false;
 
-  async function fetchPage(url, { cacheLabel } = {}) {
-    const cachePath = buildCachePath(cacheDir, url, cacheLabel);
-    const cached = await readCachedPage(cachePath, url);
-    if (cached) {
-      return cached;
-    }
-
-    if (hasMadeLiveRequest && delayMs > 0) {
-      await sleepImpl(delayMs);
-    }
-    hasMadeLiveRequest = true;
-
+  async function attemptLiveFetch(url) {
     let response;
     try {
       response = await fetchImpl(url, {
@@ -141,7 +143,37 @@ export function createFetcher(options) {
       });
     }
 
-    const html = await response.text();
+    return response.text();
+  }
+
+  async function fetchPage(url, { cacheLabel } = {}) {
+    const cachePath = buildCachePath(cacheDir, url, cacheLabel);
+    const cached = await readCachedPage(cachePath, url);
+    if (cached) {
+      return cached;
+    }
+
+    if (hasMadeLiveRequest && delayMs > 0) {
+      await sleepImpl(delayMs);
+    }
+    hasMadeLiveRequest = true;
+
+    let html;
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      try {
+        html = await attemptLiveFetch(url);
+        break;
+      } catch (err) {
+        if (attempt === 1 && isRetryableError(err)) {
+          if (retryDelayMs > 0) {
+            await sleepImpl(retryDelayMs);
+          }
+          continue;
+        }
+        throw err;
+      }
+    }
+
     const fetchedAt = nowImpl().toISOString();
     const bytes = Buffer.byteLength(html, "utf8");
 
