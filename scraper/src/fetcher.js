@@ -99,9 +99,40 @@ async function readCachedPage(cachePath, url) {
   }
 }
 
+function assertSafeTargetUrl(url, allowedHost) {
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new FetchError({
+      url,
+      status: null,
+      code: "UNSAFE_URL",
+      message: `Invalid target URL: ${url}`,
+    });
+  }
+  if (parsed.protocol !== "https:" || parsed.username || parsed.password) {
+    throw new FetchError({
+      url,
+      status: null,
+      code: "UNSAFE_URL",
+      message: `Blocked unsafe target URL: ${url}`,
+    });
+  }
+  if (allowedHost && parsed.hostname !== allowedHost) {
+    throw new FetchError({
+      url,
+      status: null,
+      code: "UNSAFE_URL",
+      message: `Blocked off-host target URL: ${url}`,
+    });
+  }
+}
+
 export function createFetcher(options) {
   const {
     userAgent,
+    allowedHost = null,
     timeoutMs = 10_000,
     delayMs = 500,
     retryDelayMs = 1_000,
@@ -121,6 +152,7 @@ export function createFetcher(options) {
           "User-Agent": userAgent,
           Accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
         },
+        redirect: "manual",
         signal: AbortSignal.timeout(timeoutMs),
       });
     } catch (err) {
@@ -143,10 +175,22 @@ export function createFetcher(options) {
       });
     }
 
-    return response.text();
+    try {
+      return await response.text();
+    } catch (err) {
+      const isTimeout =
+        err && (err.name === "TimeoutError" || err.name === "AbortError");
+      throw new FetchError({
+        url,
+        status: null,
+        code: isTimeout ? "TIMEOUT" : "NETWORK_ERROR",
+        message: err?.message || "Failed reading response body",
+      });
+    }
   }
 
   async function fetchPage(url, { cacheLabel } = {}) {
+    assertSafeTargetUrl(url, allowedHost);
     const cachePath = buildCachePath(cacheDir, url, cacheLabel);
     const cached = await readCachedPage(cachePath, url);
     if (cached) {

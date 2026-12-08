@@ -138,3 +138,85 @@ test("fetchPage waits at least delayMs between consecutive live requests", async
     await fs.rm(tempDir, { recursive: true, force: true });
   }
 });
+
+test("fetchPage enforces https and allowedHost and passes redirect manual", async () => {
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "scraper-review-ssrf-"));
+  try {
+    let capturedInit = null;
+    let fetchCalls = 0;
+    const fetcher = createFetcher({
+      userAgent: "FlyRankInternship-A9/1.0 (+https://github.com/test/repo)",
+      allowedHost: "books.toscrape.com",
+      timeoutMs: 5_000,
+      delayMs: 0,
+      retryDelayMs: 0,
+      cacheDir: tempDir,
+      fetchImpl: async (_url, init) => {
+        fetchCalls += 1;
+        capturedInit = init;
+        return new Response("", {
+          status: 302,
+          headers: { location: "https://evil.example/steal" },
+        });
+      },
+      sleepImpl: async () => {},
+    });
+
+    await assert.rejects(
+      () => fetcher.fetchPage("http://books.toscrape.com/catalogue/page-1.html"),
+      (err) => err instanceof FetchError && err.code === "UNSAFE_URL"
+    );
+    await assert.rejects(
+      () => fetcher.fetchPage("https://evil.example/catalogue/page-1.html"),
+      (err) => err instanceof FetchError && err.code === "UNSAFE_URL"
+    );
+    assert.equal(fetchCalls, 0);
+
+    await assert.rejects(
+      () => fetcher.fetchPage("https://books.toscrape.com/catalogue/redir/index.html"),
+      (err) => err instanceof FetchError && err.status === 302
+    );
+    assert.equal(fetchCalls, 1);
+    assert.equal(capturedInit.redirect, "manual");
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("fetchPage retries once when response.text() times out mid-body", async () => {
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "scraper-review-body-"));
+  try {
+    let attempts = 0;
+    const fetcher = createFetcher({
+      userAgent: "FlyRankInternship-A9/1.0 (+https://github.com/test/repo)",
+      allowedHost: "books.toscrape.com",
+      timeoutMs: 5_000,
+      delayMs: 0,
+      retryDelayMs: 10,
+      cacheDir: tempDir,
+      fetchImpl: async () => {
+        attempts += 1;
+        if (attempts === 1) {
+          return {
+            status: 200,
+            async text() {
+              const err = new Error("Body read timed out");
+              err.name = "TimeoutError";
+              throw err;
+            },
+          };
+        }
+        return new Response("<html>recovered body</html>", { status: 200 });
+      },
+      sleepImpl: async () => {},
+    });
+
+    const result = await fetcher.fetchPage(
+      "https://books.toscrape.com/catalogue/body-timeout/index.html"
+    );
+    assert.equal(result.html, "<html>recovered body</html>");
+    assert.equal(attempts, 2);
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true });
+  }
+});

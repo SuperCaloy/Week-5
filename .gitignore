@@ -1,0 +1,10 @@
+# Local workspace notes, agent rules, and non-submission files
+notes/
+rules/
+.superpowers/
+.obsidian/workspace*.json
+.obsidian/cache
+AGENTS.md
+DESIGN.md
+activity-log.md
+*.pdf
