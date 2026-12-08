@@ -2,6 +2,9 @@ import { createConfig } from "./config.js";
 import { createFetcher } from "./fetcher.js";
 import { discoverCatalogue } from "./discover.js";
 import { extractBookRecord } from "./extract.js";
+import { normalizeRecord } from "./normalize.js";
+import { validateRecords } from "./schema.js";
+import { writeOutputFiles } from "./storage.js";
 
 async function main() {
   const config = createConfig();
@@ -12,24 +15,26 @@ async function main() {
     maxPages: config.maxPages,
   });
 
-  const rawRecords = [];
+  const candidates = [];
   for (const entry of discovery.entries) {
     const page = await fetcher.fetchPage(entry.productUrl);
-    const record = extractBookRecord(page.html, {
+    const raw = extractBookRecord(page.html, {
       productUrl: entry.productUrl,
       sourcePage: entry.sourcePage,
       fetchedAt: page.fetchedAt,
     });
-    rawRecords.push(record);
+    candidates.push(normalizeRecord(raw));
   }
 
+  const { valid, invalid } = validateRecords(candidates);
+  const stored = await writeOutputFiles(config.outputDir, {
+    books: valid,
+    errors: invalid,
+  });
+
   console.log(
-    `catalogue_pages=${discovery.cataloguePages}, discovered=${discovery.discoveredCount}, unique_urls=${discovery.entries.length}, detail_pages=${rawRecords.length}`
+    `catalogue_pages=${discovery.cataloguePages}, unique_urls=${discovery.entries.length}, valid_records=${stored.uniqueCount}, invalid_records=${invalid.length}`
   );
-  if (rawRecords.length > 0) {
-    console.log("Sample raw record:");
-    console.log(JSON.stringify(rawRecords[0], null, 2));
-  }
 }
 
 main().catch((err) => {
