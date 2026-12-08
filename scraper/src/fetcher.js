@@ -1,0 +1,167 @@
+import crypto from "node:crypto";
+import fs from "node:fs/promises";
+import path from "node:path";
+
+export class FetchError extends Error {
+  constructor({ url, status = null, code = "FETCH_FAILED", message }) {
+    super(message || `Failed to fetch ${url} (status: ${status ?? code})`);
+    this.name = "FetchError";
+    this.url = url;
+    this.status = status;
+    this.code = code;
+  }
+}
+
+function sanitizeSlug(raw) {
+  return raw
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+}
+
+export function buildCachePath(cacheDir, url, label) {
+  const root = path.resolve(cacheDir);
+  let filename;
+
+  if (label) {
+    const safeLabel = sanitizeSlug(label);
+    if (!safeLabel) {
+      throw new Error(`Invalid cache label: ${label}`);
+    }
+    filename = `${safeLabel}.html`;
+  } else {
+    let pathPart = "page";
+    try {
+      const parsed = new URL(url);
+      const segments = parsed.pathname.split("/").filter(Boolean);
+      const meaningful = segments.filter((s) => s !== "index.html" && s !== "catalogue");
+      pathPart = sanitizeSlug(meaningful.join("-") || "page").slice(0, 48) || "page";
+    } catch {
+      pathPart = "page";
+    }
+    const hash = crypto.createHash("sha256").update(url).digest("hex").slice(0, 12);
+    filename = `${pathPart}-${hash}.html`;
+  }
+
+  const resolved = path.resolve(root, filename);
+  const rel = path.relative(root, resolved);
+  if (rel.startsWith("..") || path.isAbsolute(rel)) {
+    throw new Error(`Cache path escaped cacheDir: ${resolved}`);
+  }
+  return resolved;
+}
+
+function defaultSleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function readCachedPage(cachePath, url) {
+  try {
+    const html = await fs.readFile(cachePath, "utf8");
+    const metaPath = `${cachePath}.meta.json`;
+    let fetchedAt;
+    try {
+      const metaRaw = await fs.readFile(metaPath, "utf8");
+      const meta = JSON.parse(metaRaw);
+      fetchedAt = typeof meta.fetchedAt === "string" ? meta.fetchedAt : null;
+    } catch {
+      fetchedAt = null;
+    }
+    if (!fetchedAt) {
+      const stat = await fs.stat(cachePath);
+      fetchedAt = stat.mtime.toISOString();
+    }
+    return {
+      url,
+      html,
+      status: 200,
+      fromCache: true,
+      bytes: Buffer.byteLength(html, "utf8"),
+      fetchedAt,
+    };
+  } catch (err) {
+    if (err && err.code === "ENOENT") {
+      return null;
+    }
+    throw err;
+  }
+}
+
+export function createFetcher(options) {
+  const {
+    userAgent,
+    timeoutMs = 10_000,
+    delayMs = 500,
+    cacheDir,
+    fetchImpl = globalThis.fetch,
+    sleepImpl = defaultSleep,
+    nowImpl = () => new Date(),
+  } = options;
+
+  let hasMadeLiveRequest = false;
+
+  async function fetchPage(url, { cacheLabel } = {}) {
+    const cachePath = buildCachePath(cacheDir, url, cacheLabel);
+    const cached = await readCachedPage(cachePath, url);
+    if (cached) {
+      return cached;
+    }
+
+    if (hasMadeLiveRequest && delayMs > 0) {
+      await sleepImpl(delayMs);
+    }
+    hasMadeLiveRequest = true;
+
+    let response;
+    try {
+      response = await fetchImpl(url, {
+        headers: {
+          "User-Agent": userAgent,
+          Accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
+        },
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (err) {
+      const isTimeout =
+        err && (err.name === "TimeoutError" || err.name === "AbortError");
+      throw new FetchError({
+        url,
+        status: null,
+        code: isTimeout ? "TIMEOUT" : "NETWORK_ERROR",
+        message: err?.message || "Network error during fetch",
+      });
+    }
+
+    if (response.status !== 200) {
+      throw new FetchError({
+        url,
+        status: response.status,
+        code: `HTTP_${response.status}`,
+        message: `Unexpected HTTP status ${response.status} for ${url}`,
+      });
+    }
+
+    const html = await response.text();
+    const fetchedAt = nowImpl().toISOString();
+    const bytes = Buffer.byteLength(html, "utf8");
+
+    await fs.mkdir(path.dirname(cachePath), { recursive: true });
+    await fs.writeFile(cachePath, html, "utf8");
+    await fs.writeFile(
+      `${cachePath}.meta.json`,
+      JSON.stringify({ url, status: 200, fetchedAt }, null, 2),
+      "utf8"
+    );
+
+    return {
+      url,
+      html,
+      status: 200,
+      fromCache: false,
+      bytes,
+      fetchedAt,
+    };
+  }
+
+  return { fetchPage };
+}
